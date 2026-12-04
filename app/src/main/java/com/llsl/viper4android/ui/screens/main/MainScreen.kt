@@ -6,6 +6,7 @@ import android.media.AudioAttributes
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -15,7 +16,9 @@ import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.systemBars
@@ -25,10 +28,13 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.TrendingUp
 import androidx.compose.material.icons.rounded.AdminPanelSettings
 import androidx.compose.material.icons.rounded.AspectRatio
+import androidx.compose.material.icons.rounded.BatteryChargingFull
 import androidx.compose.material.icons.rounded.BlurCircular
 import androidx.compose.material.icons.rounded.BlurOn
 import androidx.compose.material.icons.rounded.BugReport
@@ -75,8 +81,10 @@ import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.app.NotificationManagerCompat
@@ -106,12 +114,15 @@ import com.llsl.viper4android.ui.components.groupedCardItems
 import com.llsl.viper4android.ui.components.layerBackdrop
 import com.llsl.viper4android.ui.components.rememberBlurBackdrop
 import com.llsl.viper4android.ui.screens.status.DriverStatusDialog
+import com.llsl.viper4android.ui.theme.StatusColors
 import com.llsl.viper4android.ui.theme.ViperTheme
 import com.llsl.viper4android.ui.util.ImmutableList
 import com.llsl.viper4android.ui.util.WideContentBox
 import com.llsl.viper4android.ui.util.rememberIsWideScreen
 import com.llsl.viper4android.ui.util.rememberPlatformToast
 import com.llsl.viper4android.ui.util.toPersistentList
+import com.llsl.viper4android.utils.BackgroundKeepAliveHelper
+import com.llsl.viper4android.utils.RootKeepAliveStatus
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -127,6 +138,7 @@ import top.yukonga.miuix.kmp.basic.NavigationRailItem
 import top.yukonga.miuix.kmp.basic.Scaffold
 import top.yukonga.miuix.kmp.basic.SmallTitle
 import top.yukonga.miuix.kmp.basic.Text
+import top.yukonga.miuix.kmp.basic.TextButton
 import top.yukonga.miuix.kmp.basic.rememberNavigationRailState
 import top.yukonga.miuix.kmp.icon.MiuixIcons
 import top.yukonga.miuix.kmp.icon.extended.ExpandLess
@@ -136,11 +148,13 @@ import top.yukonga.miuix.kmp.icon.extended.Info
 import top.yukonga.miuix.kmp.icon.extended.ListView
 import top.yukonga.miuix.kmp.icon.extended.Settings
 import top.yukonga.miuix.kmp.icon.extended.Tune
+import top.yukonga.miuix.kmp.layout.DialogDefaults
 import top.yukonga.miuix.kmp.preference.ArrowPreference
 import top.yukonga.miuix.kmp.preference.SwitchPreference
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 import top.yukonga.miuix.kmp.utils.overScrollVertical
 import top.yukonga.miuix.kmp.utils.scrollEndHaptic
+import top.yukonga.miuix.kmp.window.WindowDialog
 
 @Composable
 fun MainScreen(
@@ -177,10 +191,18 @@ fun MainScreen(
     val platform = rememberPlatformToast()
     val scope = rememberCoroutineScope()
     var checkingSessionPermission by remember { mutableStateOf(false) }
+    var ignoringBatteryOptimizations by remember {
+        mutableStateOf(BackgroundKeepAliveHelper.isIgnoringBatteryOptimizations(context))
+    }
+    var applyingRootWhitelist by remember { mutableStateOf(false) }
 
     val globalModeFallbackToast = stringResource(R.string.settings_global_mode_fallback_toast)
     val sessionModeRequiresRootToast = stringResource(R.string.settings_session_mode_requires_root)
     val notificationPermissionDeniedToast = stringResource(R.string.settings_notification_permission_denied)
+    val batteryRootSuccessToast = stringResource(R.string.settings_battery_root_success)
+    val batteryRootUnavailableToast = stringResource(R.string.settings_battery_root_unavailable)
+    val batteryRootFailedToast = stringResource(R.string.settings_battery_root_failed)
+    val batteryOpenSettingsFailedToast = stringResource(R.string.settings_battery_open_settings_failed)
 
     LaunchedEffect(globalModeFallbackNotice) {
         if (globalModeFallbackNotice) {
@@ -204,8 +226,9 @@ fun MainScreen(
             }
         }
 
-    // 返回前台时若系统通知权限已被外部撤销，同步关闭开关状态
+    // 返回前台时同步系统通知权限与电池优化白名单状态
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
+        ignoringBatteryOptimizations = BackgroundKeepAliveHelper.isIgnoringBatteryOptimizations(context)
         if (persistentNotification && !hasNotificationPermission()) {
             viewModel.togglePersistentNotification(false)
         }
@@ -224,6 +247,8 @@ fun MainScreen(
         driverStatus = driverStatus,
         autoStart = autoStart,
         persistentNotification = persistentNotification,
+        ignoringBatteryOptimizations = ignoringBatteryOptimizations,
+        applyingRootWhitelist = applyingRootWhitelist,
         globalMode = globalMode,
         aidlMode = aidlMode,
         debugMode = debugMode,
@@ -297,6 +322,68 @@ fun MainScreen(
                 viewModel.disableDebugMode()
             }
         },
+        onRequestBatteryExemption = {
+            val opened =
+                runCatching {
+                    context.startActivity(
+                        BackgroundKeepAliveHelper.createRequestIgnoreBatteryOptimizationsIntent(context),
+                    )
+                }.isSuccess ||
+                    runCatching {
+                        context.startActivity(
+                            BackgroundKeepAliveHelper.createBatteryOptimizationSettingsIntent(),
+                        )
+                    }.isSuccess ||
+                    runCatching {
+                        context.startActivity(
+                            BackgroundKeepAliveHelper.createAppDetailsSettingsIntent(context),
+                        )
+                    }.isSuccess
+            if (!opened) {
+                platform.showToast(batteryOpenSettingsFailedToast, long = false)
+            }
+        },
+        onApplyRootKeepAlive = {
+            if (!applyingRootWhitelist) {
+                applyingRootWhitelist = true
+                scope.launch {
+                    val result =
+                        try {
+                            withContext(Dispatchers.IO) {
+                                BackgroundKeepAliveHelper.applyRootKeepAliveWhitelist(context)
+                            }
+                        } finally {
+                            applyingRootWhitelist = false
+                        }
+                    ignoringBatteryOptimizations =
+                        result.batteryWhitelisted || BackgroundKeepAliveHelper.isIgnoringBatteryOptimizations(context)
+                    when (result.status) {
+                        RootKeepAliveStatus.APPLIED ->
+                            platform.showToast(batteryRootSuccessToast, long = false)
+                        RootKeepAliveStatus.ROOT_UNAVAILABLE ->
+                            platform.showToast(batteryRootUnavailableToast, long = false)
+                        RootKeepAliveStatus.FAILED ->
+                            platform.showToast(batteryRootFailedToast, long = false)
+                    }
+                }
+            }
+        },
+        onOpenBatterySettings = {
+            val opened =
+                runCatching {
+                    context.startActivity(
+                        BackgroundKeepAliveHelper.createBatteryOptimizationSettingsIntent(),
+                    )
+                }.isSuccess ||
+                    runCatching {
+                        context.startActivity(
+                            BackgroundKeepAliveHelper.createAppDetailsSettingsIntent(context),
+                        )
+                    }.isSuccess
+            if (!opened) {
+                platform.showToast(batteryOpenSettingsFailedToast, long = false)
+            }
+        },
         onOpenEqScreen = onOpenEqScreen,
         onOpenPresets = onOpenPresets,
         onOpenDevices = onOpenDevices,
@@ -315,6 +402,8 @@ private fun MainScreenContent(
     driverStatus: DriverStatus,
     autoStart: Boolean,
     persistentNotification: Boolean,
+    ignoringBatteryOptimizations: Boolean = false,
+    applyingRootWhitelist: Boolean = false,
     globalMode: Boolean,
     aidlMode: Boolean,
     debugMode: Boolean,
@@ -329,6 +418,9 @@ private fun MainScreenContent(
     onTogglePersistentNotification: (Boolean) -> Unit = {},
     onToggleGlobalMode: (Boolean) -> Unit = {},
     onToggleDebugMode: (Boolean) -> Unit = {},
+    onRequestBatteryExemption: () -> Unit = {},
+    onApplyRootKeepAlive: () -> Unit = {},
+    onOpenBatterySettings: () -> Unit = {},
     onOpenEqScreen: () -> Unit = {},
     onOpenPresets: () -> Unit = {},
     onOpenDevices: () -> Unit = {},
@@ -430,6 +522,8 @@ private fun MainScreenContent(
                 2 -> SettingsTab(
                     autoStart = autoStart,
                     persistentNotification = persistentNotification,
+                    ignoringBatteryOptimizations = ignoringBatteryOptimizations,
+                    applyingRootWhitelist = applyingRootWhitelist,
                     globalMode = globalMode,
                     debugMode = debugMode,
                     excludedApps = excludedApps,
@@ -440,6 +534,9 @@ private fun MainScreenContent(
                     onTogglePersistentNotification = onTogglePersistentNotification,
                     onToggleGlobalMode = onToggleGlobalMode,
                     onToggleDebugMode = onToggleDebugMode,
+                    onRequestBatteryExemption = onRequestBatteryExemption,
+                    onApplyRootKeepAlive = onApplyRootKeepAlive,
+                    onOpenBatterySettings = onOpenBatterySettings,
                     bottomPadding = bottomPadding,
                     onOpenExcludedApps = onOpenExcludedApps,
                     onOpenKernelFiles = onOpenKernelFiles,
@@ -909,6 +1006,8 @@ private fun EffectsTab(
 private fun SettingsTab(
     autoStart: Boolean,
     persistentNotification: Boolean,
+    ignoringBatteryOptimizations: Boolean,
+    applyingRootWhitelist: Boolean,
     globalMode: Boolean,
     debugMode: Boolean,
     excludedApps: Set<String>,
@@ -919,6 +1018,9 @@ private fun SettingsTab(
     onTogglePersistentNotification: (Boolean) -> Unit,
     onToggleGlobalMode: (Boolean) -> Unit,
     onToggleDebugMode: (Boolean) -> Unit,
+    onRequestBatteryExemption: () -> Unit,
+    onApplyRootKeepAlive: () -> Unit,
+    onOpenBatterySettings: () -> Unit,
     bottomPadding: Dp,
     onOpenExcludedApps: () -> Unit,
     onOpenKernelFiles: () -> Unit,
@@ -930,6 +1032,7 @@ private fun SettingsTab(
     val backdrop = rememberBlurBackdrop()
     val blurActive = backdrop != null
     val barColor = if (blurActive) Color.Transparent else MiuixTheme.colorScheme.surface
+    var showKeepAliveDialog by rememberSaveable { mutableStateOf(false) }
 
     Scaffold(
         modifier = Modifier.fillMaxSize(),
@@ -998,6 +1101,46 @@ private fun SettingsTab(
                                     },
                                     checked = persistentNotification,
                                     onCheckedChange = onTogglePersistentNotification
+                                )
+                            }
+                        )
+                        add(
+                            CardItem("battery_optimization") {
+                                ArrowPreference(
+                                    title = stringResource(R.string.settings_battery_optimization),
+                                    summary = stringResource(
+                                        if (ignoringBatteryOptimizations) {
+                                            R.string.settings_battery_optimization_ignored
+                                        } else {
+                                            R.string.settings_battery_optimization_desc
+                                        }
+                                    ),
+                                    startAction = {
+                                        Icon(
+                                            imageVector = Icons.Rounded.BatteryChargingFull,
+                                            contentDescription = stringResource(R.string.settings_battery_optimization),
+                                            modifier = Modifier.padding(end = 6.dp),
+                                            tint = MiuixTheme.colorScheme.onBackground
+                                        )
+                                    },
+                                    endActions = {
+                                        StatusBadge(
+                                            text = stringResource(
+                                                if (ignoringBatteryOptimizations) {
+                                                    R.string.settings_battery_status_unrestricted
+                                                } else {
+                                                    R.string.settings_battery_status_restricted
+                                                }
+                                            ),
+                                            color = if (ignoringBatteryOptimizations) {
+                                                StatusColors.healthy
+                                            } else {
+                                                StatusColors.warning
+                                            }
+                                        )
+                                    },
+                                    holdDownState = showKeepAliveDialog,
+                                    onClick = { showKeepAliveDialog = true }
                                 )
                             }
                         )
@@ -1180,6 +1323,147 @@ private fun SettingsTab(
             }
         }
     }
+
+    KeepAliveOptionsDialog(
+        show = showKeepAliveDialog,
+        ignoringBatteryOptimizations = ignoringBatteryOptimizations,
+        applyingRootWhitelist = applyingRootWhitelist,
+        onRequestBatteryExemption = {
+            showKeepAliveDialog = false
+            onRequestBatteryExemption()
+        },
+        onApplyRootKeepAlive = {
+            showKeepAliveDialog = false
+            onApplyRootKeepAlive()
+        },
+        onOpenBatterySettings = {
+            showKeepAliveDialog = false
+            onOpenBatterySettings()
+        },
+        onDismiss = { showKeepAliveDialog = false },
+    )
+}
+
+@Composable
+private fun KeepAliveOptionsDialog(
+    show: Boolean,
+    ignoringBatteryOptimizations: Boolean,
+    applyingRootWhitelist: Boolean,
+    onRequestBatteryExemption: () -> Unit,
+    onApplyRootKeepAlive: () -> Unit,
+    onOpenBatterySettings: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    WindowDialog(
+        title = stringResource(R.string.settings_battery_optimization),
+        show = show,
+        onDismissRequest = onDismiss,
+        insideMargin = DpSize(0.dp, 24.dp),
+    ) {
+        KeepAliveOptionsDialogContent(
+            ignoringBatteryOptimizations = ignoringBatteryOptimizations,
+            applyingRootWhitelist = applyingRootWhitelist,
+            onRequestBatteryExemption = onRequestBatteryExemption,
+            onApplyRootKeepAlive = onApplyRootKeepAlive,
+            onOpenBatterySettings = onOpenBatterySettings,
+            onDismiss = onDismiss,
+        )
+    }
+}
+
+@Composable
+private fun KeepAliveOptionsDialogContent(
+    ignoringBatteryOptimizations: Boolean,
+    applyingRootWhitelist: Boolean,
+    onRequestBatteryExemption: () -> Unit,
+    onApplyRootKeepAlive: () -> Unit,
+    onOpenBatterySettings: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val rowMargin = PaddingValues(horizontal = 24.dp, vertical = 12.dp)
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(max = 500.dp),
+    ) {
+        Text(
+            text = stringResource(
+                if (ignoringBatteryOptimizations) {
+                    R.string.settings_battery_dialog_summary_unrestricted
+                } else {
+                    R.string.settings_battery_dialog_summary_restricted
+                }
+            ),
+            style = MiuixTheme.textStyles.body2,
+            color = DialogDefaults.summaryColor(),
+            textAlign = TextAlign.Center,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 24.dp)
+                .padding(bottom = 12.dp),
+        )
+        Column(
+            modifier = Modifier
+                .weight(1f, fill = false)
+                .verticalScroll(rememberScrollState()),
+        ) {
+            if (!ignoringBatteryOptimizations) {
+                ArrowPreference(
+                    title = stringResource(R.string.settings_battery_request_exemption),
+                    summary = stringResource(R.string.settings_battery_request_exemption_desc),
+                    startAction = {
+                        Icon(
+                            imageVector = Icons.Rounded.BatteryChargingFull,
+                            contentDescription = null,
+                            tint = MiuixTheme.colorScheme.onBackground,
+                            modifier = Modifier.padding(end = 6.dp),
+                        )
+                    },
+                    onClick = onRequestBatteryExemption,
+                    insideMargin = rowMargin,
+                )
+            }
+            ArrowPreference(
+                title = stringResource(R.string.settings_battery_root_whitelist),
+                summary = stringResource(R.string.settings_battery_root_whitelist_desc),
+                enabled = !applyingRootWhitelist,
+                startAction = {
+                    Icon(
+                        imageVector = Icons.Rounded.AdminPanelSettings,
+                        contentDescription = null,
+                        tint = MiuixTheme.colorScheme.onBackground.copy(
+                            alpha = if (applyingRootWhitelist) 0.38f else 1f,
+                        ),
+                        modifier = Modifier.padding(end = 6.dp),
+                    )
+                },
+                onClick = onApplyRootKeepAlive,
+                insideMargin = rowMargin,
+            )
+            ArrowPreference(
+                title = stringResource(R.string.settings_battery_open_settings),
+                summary = stringResource(R.string.settings_battery_open_settings_desc),
+                startAction = {
+                    Icon(
+                        imageVector = MiuixIcons.Settings,
+                        contentDescription = null,
+                        tint = MiuixTheme.colorScheme.onBackground,
+                        modifier = Modifier.padding(end = 6.dp),
+                    )
+                },
+                onClick = onOpenBatterySettings,
+                insideMargin = rowMargin,
+            )
+        }
+        Spacer(modifier = Modifier.height(16.dp))
+        TextButton(
+            text = stringResource(R.string.action_close),
+            onClick = onDismiss,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 24.dp),
+        )
+    }
 }
 
 @Immutable
@@ -1357,6 +1641,21 @@ private fun MainWideScreenPreview() {
             appVersionName = "2.1.2",
             effectActions = PreviewEffectActions,
             initialPage = 0,
+        )
+    }
+}
+
+@Preview(name = "Keep-Alive Dialog", showBackground = true)
+@Composable
+private fun KeepAliveOptionsDialogPreview() {
+    ViperTheme {
+        KeepAliveOptionsDialogContent(
+            ignoringBatteryOptimizations = false,
+            applyingRootWhitelist = false,
+            onRequestBatteryExemption = {},
+            onApplyRootKeepAlive = {},
+            onOpenBatterySettings = {},
+            onDismiss = {},
         )
     }
 }

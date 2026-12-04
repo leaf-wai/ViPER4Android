@@ -267,6 +267,7 @@ class ViperRepository
         companion object {
             const val PREF_MASTER_ENABLE = "master_enable"
             const val PREF_AUTO_START = "auto_start"
+            const val DEFAULT_AUTO_START = false
             const val PREF_PERSISTENT_NOTIFICATION = "persistent_notification"
             const val PREF_GLOBAL_MODE = "global_mode"
             const val PREF_DEBUG_MODE = "debug_mode"

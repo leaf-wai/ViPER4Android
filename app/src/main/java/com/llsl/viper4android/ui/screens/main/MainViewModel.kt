@@ -415,7 +415,10 @@ class MainViewModel
         }
 
         private suspend fun loadSettingsPreferences() {
-            autoStartEnabled.value = repository.getBooleanPreference(PREF_AUTO_START, false).first()
+            autoStartEnabled.value =
+                repository
+                    .getBooleanPreference(PREF_AUTO_START, ViperRepository.DEFAULT_AUTO_START)
+                    .first()
             persistentNotificationEnabled.value =
                 repository.getBooleanPreference(PREF_PERSISTENT_NOTIFICATION, false).first()
             globalModeEnabled.value = repository.resolveEffectiveGlobalMode(getApplication())

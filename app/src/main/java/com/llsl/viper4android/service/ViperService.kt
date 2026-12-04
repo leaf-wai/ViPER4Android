@@ -12,8 +12,11 @@ import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.media.AudioAttributes
+import android.media.AudioManager
+import android.media.AudioPlaybackConfiguration
 import android.os.Binder
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
@@ -50,6 +53,7 @@ import com.llsl.viper4android.viper.ViperTransport
 import dagger.hilt.android.AndroidEntryPoint
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -62,6 +66,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 import java.io.File
 import java.nio.ByteBuffer
@@ -81,7 +86,10 @@ class ViperService : LifecycleService() {
         private const val REQUEST_CODE_TOGGLE_MASTER = 1
         private const val DDC_DRAIN_DELAY_MS = 50L
         private val NOTIFICATION_INITIAL_STREAM_PROBE_DELAY = 400.milliseconds
-        private val NOTIFICATION_POLL_INTERVAL = 1500.milliseconds
+        private val NOTIFICATION_POLL_ACTIVE_INTERVAL = 1500.milliseconds
+        private val NOTIFICATION_POLL_IDLE_BACKOFF_INTERVAL = 5000.milliseconds
+        private val NOTIFICATION_POLL_DEEP_IDLE_INTERVAL = 15000.milliseconds
+        private const val NOTIFICATION_IDLE_TICKS_BEFORE_DEEP_BACKOFF = 3
 
         const val ACTION_START = "com.llsl.viper4android.service.START"
         const val ACTION_STOP = "com.llsl.viper4android.service.STOP"
@@ -226,7 +234,6 @@ class ViperService : LifecycleService() {
 
     private data class DecodedKernel(
         val samples: FloatArray,
-        val rawBytes: ByteArray,
         val totalFloats: Int,
         val channelCount: Int,
         val crc: Int,
@@ -241,7 +248,6 @@ class ViperService : LifecycleService() {
             if (channelCount != other.channelCount) return false
             if (crc != other.crc) return false
             if (!samples.contentEquals(other.samples)) return false
-            if (!rawBytes.contentEquals(other.rawBytes)) return false
 
             return true
         }
@@ -251,7 +257,6 @@ class ViperService : LifecycleService() {
             result = 31 * result + channelCount
             result = 31 * result + crc
             result = 31 * result + samples.contentHashCode()
-            result = 31 * result + rawBytes.contentHashCode()
             return result
         }
     }
@@ -264,6 +269,7 @@ class ViperService : LifecycleService() {
     private data class NotificationSnapshot(
         val installed: Boolean?,
         val masterEnabled: Boolean,
+        val realtimeStatusEnabled: Boolean,
         val streaming: Boolean,
         val aidlMode: Boolean,
         val globalMode: Boolean,
@@ -291,12 +297,33 @@ class ViperService : LifecycleService() {
     private var inForeground: Boolean = false
     private var screenReceiverRegistered: Boolean = false
     private var isScreenInteractive: Boolean = true
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val notificationMonitorWakeup = Channel<Unit>(Channel.CONFLATED)
+    private var playbackCallbackRegistered: Boolean = false
+    private var hasActiveAudioPlayback: Boolean = false
     private var notificationMonitorJob: Job? = null
     private var hasProbedDriverOnce: Boolean = false
     private var lastNotifDriverFrames: Long = -1L
     private var cachedDriverInstalled: Boolean = false
     private var cachedStreaming: Boolean = false
     private var lastNotificationSnapshot: NotificationSnapshot? = null
+
+    private val notificationPlaybackCallback =
+        object : AudioManager.AudioPlaybackCallback() {
+            override fun onPlaybackConfigChanged(configs: MutableList<AudioPlaybackConfiguration>) {
+                val active = configs.isNotEmpty()
+                val changed = active != hasActiveAudioPlayback
+                hasActiveAudioPlayback = active
+                if (!inForeground || !shouldMonitorNotificationStatus() || !isScreenInteractive) return
+                if (changed || (active && !cachedStreaming)) {
+                    if (notificationMonitorJob?.isActive == true) {
+                        notificationMonitorWakeup.trySend(Unit)
+                    } else {
+                        startNotificationMonitor()
+                    }
+                }
+            }
+        }
 
     private val screenStateReceiver =
         object : BroadcastReceiver() {
@@ -312,7 +339,7 @@ class ViperService : LifecycleService() {
 
                     Intent.ACTION_SCREEN_ON -> {
                         isScreenInteractive = true
-                        if (persistentNotificationEnabled) {
+                        if (shouldMonitorNotificationStatus()) {
                             lastNotifDriverFrames = -1L
                             startNotificationMonitor()
                         }
@@ -444,7 +471,7 @@ class ViperService : LifecycleService() {
             withContext(Dispatchers.Main.immediate) {
                 cachedStreaming = false
                 lastNotifDriverFrames = -1L
-                notifyStatusChanged(restartMonitor = false)
+                syncNotificationState()
             }
             return
         }
@@ -608,6 +635,29 @@ class ViperService : LifecycleService() {
             }
         }
         return START_STICKY
+    }
+
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        super.onTaskRemoved(rootIntent)
+        FileLogger.i("Service", "Task removed (inForeground=$inForeground, master=$masterEnabled)")
+        if (shouldStayForeground() && !inForeground) {
+            syncNotificationState()
+        }
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= TRIM_MEMORY_UI_HIDDEN) {
+            val cleared =
+                synchronized(decodedKernelCache) {
+                    val count = decodedKernelCache.size
+                    if (count > 0) decodedKernelCache.clear()
+                    count
+                }
+            if (cleared > 0) {
+                FileLogger.d("Service", "Trimmed $cleared cached kernel(s) on memory level $level")
+            }
+        }
     }
 
     override fun onDestroy() {
@@ -964,16 +1014,19 @@ class ViperService : LifecycleService() {
                 totalFloats = d.samples.size
                 channelCount = d.channels
                 FileLogger.i("Service", "Kernel decoded: $fileName samples=$totalFloats ch=$channelCount")
-                val rawBytes =
-                    ByteBuffer
-                        .allocate(totalFloats * 4)
-                        .order(ByteOrder.LITTLE_ENDIAN)
-                        .also { for (f in samples) it.putFloat(f) }
-                        .array()
-                crc = CRC32().apply { update(rawBytes) }.value.toInt()
+                val crc32 = CRC32()
+                val chunkBuf = ByteBuffer.allocate(4096).order(ByteOrder.LITTLE_ENDIAN)
+                var idx = 0
+                while (idx < totalFloats) {
+                    chunkBuf.clear()
+                    val count = minOf(1024, totalFloats - idx)
+                    repeat(count) { chunkBuf.putFloat(samples[idx++]) }
+                    crc32.update(chunkBuf.array(), 0, count * 4)
+                }
+                crc = crc32.value.toInt()
                 synchronized(decodedKernelCache) {
                     decodedKernelCache[src.absolutePath] =
-                        DecodedKernel(samples, rawBytes, totalFloats, channelCount, crc)
+                        DecodedKernel(samples, totalFloats, channelCount, crc)
                 }
             }
 
@@ -1136,23 +1189,41 @@ class ViperService : LifecycleService() {
         return granted && NotificationManagerCompat.from(this).areNotificationsEnabled()
     }
 
+    /** 总开关开启或用户启用常驻状态通知时，保持前台服务优先级（不依赖通知权限）。 */
+    private fun shouldStayForeground(): Boolean = masterEnabled || persistentNotificationEnabled
+
+    /** 仅当开启常驻状态通知且系统允许展示通知时，才启动亮屏驱动状态轮询。 */
+    private fun shouldMonitorNotificationStatus(): Boolean =
+        persistentNotificationEnabled && canPostNotifications()
+
     private fun syncNotificationState() {
-        if (persistentNotificationEnabled && canPostNotifications()) {
-            registerScreenReceiver()
+        if (shouldStayForeground()) {
             val snapshot = buildNotificationSnapshot()
             val notification = buildStatusNotification(snapshot)
             if (!inForeground) {
                 enterForeground(notification)
-                lastNotificationSnapshot = snapshot
+                if (inForeground) {
+                    lastNotificationSnapshot = snapshot
+                }
             } else {
                 postNotificationIfChanged(snapshot)
             }
-            if (isScreenInteractive && notificationMonitorJob?.isActive != true) {
-                startNotificationMonitor()
+            if (shouldMonitorNotificationStatus()) {
+                registerScreenReceiver()
+                if (isScreenInteractive && notificationMonitorJob?.isActive != true) {
+                    startNotificationMonitor()
+                }
+            } else {
+                stopNotificationMonitor()
+                unregisterScreenReceiver()
+                cachedStreaming = false
+                lastNotifDriverFrames = -1L
             }
         } else {
             stopNotificationMonitor()
             unregisterScreenReceiver()
+            cachedStreaming = false
+            lastNotifDriverFrames = -1L
             if (inForeground) {
                 exitForeground()
             } else {
@@ -1163,13 +1234,18 @@ class ViperService : LifecycleService() {
     }
 
     private fun notifyStatusChanged(restartMonitor: Boolean) {
-        if (!persistentNotificationEnabled || !canPostNotifications()) return
+        if (!shouldStayForeground()) {
+            if (inForeground) {
+                syncNotificationState()
+            }
+            return
+        }
         if (!inForeground) {
             syncNotificationState()
             return
         }
         postNotificationIfChanged()
-        if (restartMonitor && isScreenInteractive) {
+        if (restartMonitor && shouldMonitorNotificationStatus() && isScreenInteractive) {
             startNotificationMonitor()
         }
     }
@@ -1222,14 +1298,39 @@ class ViperService : LifecycleService() {
         screenReceiverRegistered = false
     }
 
+    private fun registerNotificationPlaybackCallback() {
+        val audioManager = getSystemService(AudioManager::class.java) ?: return
+        hasActiveAudioPlayback =
+            runCatching { audioManager.activePlaybackConfigurations.isNotEmpty() }.getOrDefault(defaultValue = false)
+        if (playbackCallbackRegistered) return
+        runCatching {
+            audioManager.registerAudioPlaybackCallback(notificationPlaybackCallback, mainHandler)
+            playbackCallbackRegistered = true
+        }.onFailure { e ->
+            FileLogger.w("Service", "Unable to register notification playback callback: ${e.message}")
+        }
+    }
+
+    private fun unregisterNotificationPlaybackCallback() {
+        if (!playbackCallbackRegistered) return
+        runCatching {
+            getSystemService(AudioManager::class.java)?.unregisterAudioPlaybackCallback(notificationPlaybackCallback)
+        }
+        playbackCallbackRegistered = false
+        hasActiveAudioPlayback = false
+    }
+
     private fun startNotificationMonitor() {
-        if (!persistentNotificationEnabled || !isScreenInteractive || !canPostNotifications()) return
+        if (!inForeground || !shouldMonitorNotificationStatus() || !isScreenInteractive) return
+        registerNotificationPlaybackCallback()
         notificationMonitorJob?.cancel()
+        notificationMonitorWakeup.tryReceive()
         notificationMonitorJob =
             lifecycleScope.launch {
                 if (!configLoaded) ensureConfigLoaded()
                 var firstTick = true
-                while (persistentNotificationEnabled && isScreenInteractive) {
+                var idleTicks = 0
+                while (inForeground && shouldMonitorNotificationStatus() && isScreenInteractive) {
                     if (shouldProbeDriverForNotification()) {
                         probeDriverForNotification()
                     } else {
@@ -1239,16 +1340,41 @@ class ViperService : LifecycleService() {
                     postNotificationIfChanged()
 
                     if (!masterEnabled || (!useAidlTypeUuid && !globalMode && enabledSessionCount() == 0)) {
+                        unregisterNotificationPlaybackCallback()
                         break
                     }
+
                     val waitDuration =
-                        if (firstTick && lastNotifDriverFrames >= 0L && !cachedStreaming) {
-                            NOTIFICATION_INITIAL_STREAM_PROBE_DELAY
-                        } else {
-                            NOTIFICATION_POLL_INTERVAL
+                        when {
+                            cachedStreaming -> {
+                                idleTicks = 0
+                                NOTIFICATION_POLL_ACTIVE_INTERVAL
+                            }
+
+                            firstTick && lastNotifDriverFrames >= 0L -> {
+                                NOTIFICATION_INITIAL_STREAM_PROBE_DELAY
+                            }
+
+                            else -> {
+                                idleTicks++
+                                when {
+                                    hasActiveAudioPlayback && idleTicks <= 2 -> NOTIFICATION_POLL_ACTIVE_INTERVAL
+                                    idleTicks <= NOTIFICATION_IDLE_TICKS_BEFORE_DEEP_BACKOFF ->
+                                        NOTIFICATION_POLL_IDLE_BACKOFF_INTERVAL
+                                    else -> NOTIFICATION_POLL_DEEP_IDLE_INTERVAL
+                                }
+                            }
                         }
                     firstTick = false
-                    delay(waitDuration)
+                    val wokenByEvent =
+                        withTimeoutOrNull(waitDuration) {
+                            notificationMonitorWakeup.receive()
+                            true
+                        } == true
+                    if (wokenByEvent) {
+                        idleTicks = 0
+                        firstTick = true
+                    }
                 }
             }
     }
@@ -1256,6 +1382,7 @@ class ViperService : LifecycleService() {
     private fun stopNotificationMonitor() {
         notificationMonitorJob?.cancel()
         notificationMonitorJob = null
+        unregisterNotificationPlaybackCallback()
     }
 
     private fun shouldProbeDriverForNotification(): Boolean {
@@ -1300,10 +1427,12 @@ class ViperService : LifecycleService() {
 
     private fun buildNotificationSnapshot(): NotificationSnapshot {
         val masterOn = masterEnabled
+        val realtimeEnabled = shouldMonitorNotificationStatus()
         return NotificationSnapshot(
             installed = if (hasProbedDriverOnce) cachedDriverInstalled else null,
             masterEnabled = masterOn,
-            streaming = masterOn && cachedStreaming,
+            realtimeStatusEnabled = realtimeEnabled,
+            streaming = masterOn && realtimeEnabled && cachedStreaming,
             aidlMode = useAidlTypeUuid,
             globalMode = globalMode,
             deviceName = resolveDisplayDeviceName(),
@@ -1312,13 +1441,15 @@ class ViperService : LifecycleService() {
     }
 
     private fun postNotificationIfChanged(snapshot: NotificationSnapshot = buildNotificationSnapshot()) {
-        if (!inForeground || !persistentNotificationEnabled) return
+        if (!inForeground) return
         if (snapshot == lastNotificationSnapshot) return
         lastNotificationSnapshot = snapshot
-        getSystemService(NotificationManager::class.java)?.notify(
-            NOTIFICATION_ID,
-            buildStatusNotification(snapshot),
-        )
+        if (canPostNotifications()) {
+            getSystemService(NotificationManager::class.java)?.notify(
+                NOTIFICATION_ID,
+                buildStatusNotification(snapshot),
+            )
+        }
     }
 
     private fun requestMasterTileUpdate() {
@@ -1350,6 +1481,7 @@ class ViperService : LifecycleService() {
             when {
                 notInstalled -> getString(R.string.overview_driver_not_installed)
                 !snapshot.masterEnabled -> getString(R.string.notification_status_disabled)
+                !snapshot.realtimeStatusEnabled -> getString(R.string.notification_status_running)
                 snapshot.streaming -> getString(R.string.overview_driver_working)
                 else -> getString(R.string.overview_status_standby)
             }
@@ -1390,10 +1522,10 @@ class ViperService : LifecycleService() {
             Intent(this, ViperService::class.java).apply {
                 action = ACTION_TOGGLE_MASTER
                 putExtra(EXTRA_MASTER_ENABLED, !snapshot.masterEnabled)
-                putExtra(EXTRA_MUST_START_FOREGROUND, false)
+                putExtra(EXTRA_MUST_START_FOREGROUND, true)
             }
         val togglePendingIntent =
-            PendingIntent.getService(
+            PendingIntent.getForegroundService(
                 this,
                 REQUEST_CODE_TOGGLE_MASTER,
                 toggleIntent,
